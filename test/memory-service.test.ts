@@ -758,4 +758,77 @@ describe("MemoryService", () => {
       })
     ).rejects.toMatchObject({ code: "validation_failed" } satisfies Partial<DomainError>);
   });
+
+  it("evaluates lint orphans and unresolved links strictly on current revisions", async () => {
+    const { actor, service } = await fixture("lint-current-links");
+
+    await service.ingest(actor, {
+      operationId: "lint-cur-1",
+      reason: "create target note",
+      slug: "incoming-only",
+      type: "note",
+      title: "Incoming only",
+      summary: "Linked from hub note",
+      body: "No outgoing links here."
+    });
+    await service.ingest(actor, {
+      operationId: "lint-cur-2",
+      reason: "create hub note linking to incoming-only",
+      slug: "hub-note",
+      type: "note",
+      title: "Hub note",
+      summary: "Links to incoming-only",
+      body: "References [[incoming-only]]."
+    });
+    const formerTarget = await service.ingest(actor, {
+      operationId: "lint-cur-3",
+      reason: "create formerly linked target",
+      slug: "formerly-linked",
+      type: "note",
+      title: "Formerly linked",
+      summary: "Was linked only in a past revision",
+      body: "No links."
+    });
+    const editedSource = await service.ingest(actor, {
+      operationId: "lint-cur-4",
+      reason: "create note with link that will be removed",
+      slug: "unlinked-after-edit",
+      type: "note",
+      title: "Unlinked after edit",
+      summary: "Has a link in rev 1 only",
+      body: "Points to [[formerly-linked]] and [[gone-missing]]."
+    });
+    await service.ingest(actor, {
+      operationId: "lint-cur-5",
+      reason: "remove all links in revision 2",
+      slug: "unlinked-after-edit",
+      expectedRevisionId: editedSource.revisionId,
+      summary: "Links removed in rev 2",
+      body: "No longer links anywhere."
+    });
+    await service.ingest(actor, {
+      operationId: "lint-cur-6",
+      reason: "create note with unresolved outgoing link",
+      slug: "dangling-source",
+      type: "note",
+      title: "Dangling source",
+      summary: "Only has an unresolved outgoing link",
+      body: "Mentions [[still-missing]]."
+    });
+
+    expect(formerTarget.revisionNumber).toBe(1);
+    const findings = await service.lint(actor, 200);
+
+    // incoming-only and hub-note are connected via current revision; dangling-source has a current outgoing link.
+    expect(findings.filter(({ kind }) => kind === "orphan").map(({ slug }) => slug)).toEqual([
+      "formerly-linked",
+      "unlinked-after-edit"
+    ]);
+    // Historical unresolved link [[gone-missing]] must not be reported; current [[still-missing]] must be.
+    expect(
+      findings
+        .filter(({ kind }) => kind === "unresolved_reference")
+        .map(({ slug, detail }) => ({ slug, detail }))
+    ).toEqual([{ slug: "dangling-source", detail: "Target still-missing does not exist" }]);
+  });
 });
