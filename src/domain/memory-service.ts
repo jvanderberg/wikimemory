@@ -534,63 +534,133 @@ export class MemoryService {
     const [unresolved, missing, orphans, stale] = await Promise.all([
       this.db
         .prepare(
-          `SELECT d.slug, rl.target_slug
-         FROM documents d JOIN current_revisions r ON r.doc_id = d.id
-         JOIN revision_links rl ON rl.revision_id = r.id AND rl.workspace_id = d.workspace_id
-         WHERE d.workspace_id = ? AND NOT EXISTS (
-           SELECT 1 FROM documents target
-           WHERE target.workspace_id = d.workspace_id AND target.slug = rl.target_slug
-         )
-           AND NOT EXISTS (
-             SELECT 1 FROM revision_metadata archived
-             WHERE archived.workspace_id = d.workspace_id AND archived.revision_id = r.id
-               AND archived.key = 'status' AND archived.value = 'archived'
+          `WITH cur AS MATERIALIZED (
+             SELECT r.id, r.doc_id
+             FROM revisions r
+             JOIN (
+               SELECT doc_id, MAX(revision_number) AS revision_number
+               FROM revisions
+               WHERE workspace_id = ?
+               GROUP BY doc_id
+             ) latest
+               ON latest.doc_id = r.doc_id
+              AND latest.revision_number = r.revision_number
+             WHERE r.workspace_id = ?
            )
-         ORDER BY d.slug, rl.target_slug LIMIT ?`
+           SELECT d.slug, rl.target_slug
+           FROM documents d
+           JOIN cur r ON r.doc_id = d.id
+           CROSS JOIN revision_links rl
+           WHERE d.workspace_id = ?
+             AND rl.revision_id = r.id
+             AND +rl.workspace_id = d.workspace_id
+             AND NOT EXISTS (
+               SELECT 1 FROM documents target
+               WHERE target.workspace_id = d.workspace_id AND target.slug = rl.target_slug
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM revision_metadata archived
+               WHERE archived.workspace_id = d.workspace_id AND archived.revision_id = r.id
+                 AND archived.key = 'status' AND archived.value = 'archived'
+             )
+           ORDER BY d.slug, rl.target_slug LIMIT ?`
         )
-        .bind(actor.workspaceId, bounded)
+        .bind(actor.workspaceId, actor.workspaceId, actor.workspaceId, bounded)
         .all<{ slug: string; target_slug: string }>(),
       this.db
         .prepare(
-          `SELECT d.slug FROM documents d JOIN current_revisions r ON r.doc_id = d.id
-         WHERE d.workspace_id = ? AND d.type != 'system' AND (r.summary IS NULL OR trim(r.summary) = '')
-           AND NOT EXISTS (
-             SELECT 1 FROM revision_metadata archived
-             WHERE archived.workspace_id = d.workspace_id AND archived.revision_id = r.id
-               AND archived.key = 'status' AND archived.value = 'archived'
+          `WITH cur AS MATERIALIZED (
+             SELECT r.id, r.doc_id, r.summary
+             FROM revisions r
+             JOIN (
+               SELECT doc_id, MAX(revision_number) AS revision_number
+               FROM revisions
+               WHERE workspace_id = ?
+               GROUP BY doc_id
+             ) latest
+               ON latest.doc_id = r.doc_id
+              AND latest.revision_number = r.revision_number
+             WHERE r.workspace_id = ?
            )
-         ORDER BY d.slug LIMIT ?`
+           SELECT d.slug
+           FROM documents d
+           JOIN cur r ON r.doc_id = d.id
+           WHERE d.workspace_id = ? AND d.type != 'system' AND (r.summary IS NULL OR trim(r.summary) = '')
+             AND NOT EXISTS (
+               SELECT 1 FROM revision_metadata archived
+               WHERE archived.workspace_id = d.workspace_id AND archived.revision_id = r.id
+                 AND archived.key = 'status' AND archived.value = 'archived'
+             )
+           ORDER BY d.slug LIMIT ?`
         )
-        .bind(actor.workspaceId, bounded)
+        .bind(actor.workspaceId, actor.workspaceId, actor.workspaceId, bounded)
         .all<{ slug: string }>(),
       this.db
         .prepare(
-          `SELECT d.slug FROM documents d JOIN current_revisions r ON r.doc_id = d.id
-         WHERE d.workspace_id = ? AND d.type != 'system'
-           AND NOT EXISTS (
-             SELECT 1 FROM revision_metadata archived
-             WHERE archived.workspace_id = d.workspace_id AND archived.revision_id = r.id
-               AND archived.key = 'status' AND archived.value = 'archived'
+          `WITH cur AS MATERIALIZED (
+             SELECT r.id, r.doc_id
+             FROM revisions r
+             JOIN (
+               SELECT doc_id, MAX(revision_number) AS revision_number
+               FROM revisions
+               WHERE workspace_id = ?
+               GROUP BY doc_id
+             ) latest
+               ON latest.doc_id = r.doc_id
+              AND latest.revision_number = r.revision_number
+             WHERE r.workspace_id = ?
+           ),
+           current_links AS MATERIALIZED (
+             SELECT cur.doc_id AS source_doc_id, rl.target_document_id
+             FROM cur
+             CROSS JOIN revision_links rl
+             WHERE rl.revision_id = cur.id
+               AND +rl.workspace_id = ?
+               AND (rl.target_document_id IS NULL OR rl.target_document_id != cur.doc_id)
+           ),
+           connected AS MATERIALIZED (
+             SELECT source_doc_id AS doc_id FROM current_links
+             UNION
+             SELECT target_document_id AS doc_id FROM current_links WHERE target_document_id IS NOT NULL
            )
-           AND NOT EXISTS (
-             SELECT 1 FROM revision_links rl JOIN current_revisions sr ON sr.id = rl.revision_id
-             WHERE rl.workspace_id = d.workspace_id AND (rl.target_document_id = d.id OR sr.doc_id = d.id)
-               AND (rl.target_document_id IS NULL OR rl.target_document_id != sr.doc_id)
-           )
-         ORDER BY d.slug LIMIT ?`
+           SELECT d.slug
+           FROM documents d
+           JOIN cur r ON r.doc_id = d.id
+           WHERE d.workspace_id = ? AND d.type != 'system'
+             AND NOT EXISTS (SELECT 1 FROM connected c WHERE c.doc_id = d.id)
+             AND NOT EXISTS (
+               SELECT 1 FROM revision_metadata archived
+               WHERE archived.workspace_id = d.workspace_id AND archived.revision_id = r.id
+                 AND archived.key = 'status' AND archived.value = 'archived'
+             )
+           ORDER BY d.slug LIMIT ?`
         )
-        .bind(actor.workspaceId, bounded)
+        .bind(actor.workspaceId, actor.workspaceId, actor.workspaceId, actor.workspaceId, bounded)
         .all<{ slug: string }>(),
       this.db
         .prepare(
-          `SELECT d.slug, rm2.value last_active
-         FROM documents d JOIN current_revisions r ON r.doc_id = d.id
-         JOIN revision_metadata rm ON rm.revision_id = r.id AND rm.key = 'status' AND rm.value = 'active'
-         JOIN revision_metadata rm2 ON rm2.revision_id = r.id AND rm2.key = 'last_active'
-         WHERE d.workspace_id = ? AND d.type = 'project' AND date(rm2.value) < date('now', '-90 days')
-         ORDER BY d.slug LIMIT ?`
+          `WITH cur AS MATERIALIZED (
+             SELECT r.id, r.doc_id
+             FROM revisions r
+             JOIN (
+               SELECT doc_id, MAX(revision_number) AS revision_number
+               FROM revisions
+               WHERE workspace_id = ?
+               GROUP BY doc_id
+             ) latest
+               ON latest.doc_id = r.doc_id
+              AND latest.revision_number = r.revision_number
+             WHERE r.workspace_id = ?
+           )
+           SELECT d.slug, rm2.value last_active
+           FROM documents d
+           JOIN cur r ON r.doc_id = d.id
+           JOIN revision_metadata rm ON rm.revision_id = r.id AND rm.key = 'status' AND rm.value = 'active'
+           JOIN revision_metadata rm2 ON rm2.revision_id = r.id AND rm2.key = 'last_active'
+           WHERE d.workspace_id = ? AND d.type = 'project' AND date(rm2.value) < date('now', '-90 days')
+           ORDER BY d.slug LIMIT ?`
         )
-        .bind(actor.workspaceId, bounded)
+        .bind(actor.workspaceId, actor.workspaceId, actor.workspaceId, bounded)
         .all<{ slug: string; last_active: string }>()
     ]);
     return [

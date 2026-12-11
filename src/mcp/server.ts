@@ -114,6 +114,7 @@ function safeError(error: unknown) {
       isError: true
     };
   }
+  console.error("Wikimemory MCP internal error", error);
   return {
     content: [textContent("internal_error: Wikimemory request failed")],
     structuredContent: { code: "internal_error", message: "Wikimemory request failed" },
